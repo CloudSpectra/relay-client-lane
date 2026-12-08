@@ -1,0 +1,143 @@
+# Lend a Linux, macOS and Windows machine to a remote test session.
+#
+# This workflow contains NO knowledge of what the session does. It starts a loopback
+# command agent, opens an SSH reverse forward to the rendezvous host, and waits. Every
+# instruction -- what to download, what to install, what to run -- arrives at run time
+# over that forward.
+#
+# That is a deliberate constraint, not an accident of design. This repository is PUBLIC:
+# its Actions logs are world-readable and its workflow_dispatch inputs are never masked.
+# So the inputs carry only an opaque session id, a platform list and a bound, and
+# everything else travels in a per-session repository secret which is deleted as soon as
+# the session has claimed it.
+#
+# Consequences that must not be "tidied up" later:
+#   * no `actions/upload-artifact`, ever -- the session's scratch directory can hold
+#     private key material;
+#   * no `set -x`, no `echo` of any input, no diagnostic dump step;
+#   * no product name, port, URL or filename anywhere in this file.
+
+name: client-lane
+run-name: client-lane ${{ inputs.correlation }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      session:
+        description: "Opaque session id. Selects the per-session secret."
+        required: true
+        type: string
+      platforms:
+        description: "Comma-separated: linux, macos, windows; append -b for a second machine of one OS."
+        required: true
+        default: linux
+        type: string
+      timeout_minutes:
+        description: "Hold the machine for at most this long."
+        required: true
+        default: "60"
+        type: string
+      correlation:
+        description: "Echoed into the run name so the caller can find this run."
+        required: true
+        type: string
+
+# Nothing here needs the repository. A compromised agent must not find a usable token.
+permissions: {}
+
+concurrency:
+  # One live session per id. A re-dispatch supersedes rather than races: two runners
+  # requesting the same reverse-forward port would leave the second silently forwarding
+  # nothing.
+  group: client-lane-${{ inputs.session }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.build.outputs.matrix }}
+      job_timeout: ${{ steps.build.outputs.job_timeout }}
+    steps:
+      - id: build
+        # An unknown platform name is an ERROR. A typo must not quietly reduce the lane to
+        # nothing while still reporting success -- the caller would wait out its whole
+        # timeout for a machine that was never asked for.
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          # `python3` is NOT reliably available on Windows: there is no system python
+          # there and the tool cache exposes python.exe only, so a bare `python3` finds
+          # the Store stub and the job dies with a message about the Microsoft Store.
+          runners = {
+              "linux":   ("ubuntu-24.04",  "python3"),
+              "macos":   ("macos-latest",  "python3"),
+              "windows": ("windows-2025",  "python"),
+          }
+          wanted = [p.strip().lower() for p in os.environ["PLATFORMS"].split(",") if p.strip()]
+          if not wanted:
+              raise SystemExit("no platforms were requested")
+          # A leg is "<os>" or "<os>-b": the second is a SECOND machine of the same OS, for a
+          # session that needs two of them. Each leg is still told its own name, so each
+          # selects its own coordinates and never shares another leg's forward.
+          def os_of(leg):
+              base, sep, slot = leg.partition("-")
+              if base not in runners or (sep and slot != "b"):
+                  return ""
+              return base
+          bad = [p for p in wanted if not os_of(p)]
+          if bad:
+              raise SystemExit("unknown platform(s): " + ", ".join(bad))
+          include = [{"platform": p, "runner": runners[os_of(p)][0], "py": runners[os_of(p)][1]}
+                     for p in dict.fromkeys(wanted)]
+          print("matrix=" + json.dumps({"include": include}))
+          # The job cap is computed HERE because an Actions expression has no arithmetic:
+          # `fromJSON(inputs.timeout_minutes) + 3` is a parse error, and the workflow is
+          # rejected at dispatch time rather than failing visibly in a run.
+          print("job_timeout=%d" % (int(os.environ["TIMEOUT_MINUTES"]) + 3))
+          PY
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+          TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+
+  lend:
+    needs: plan
+    # The marker in the name is how the caller pairs a verdict with a platform. Matching
+    # on the runner label instead would silently mis-pair the day an image is renamed.
+    name: lend [${{ matrix.platform }}]
+    runs-on: ${{ matrix.runner }}
+    # *** THE JOB CAP MUST BE LOOSER THAN THE PROCESS'S OWN DEADLINE, NOT EQUAL TO IT. ***
+    # cs_runner stops itself at timeout_minutes and exits 0. With the job capped at the
+    # same number the runner killed it first and all three legs reported `cancelled`
+    # instead of `success` -- measured live on 2026-08-06. A cap reached is a FAILURE, not
+    # a skip, so the margin is what lets a clean finish look like one.
+    timeout-minutes: ${{ fromJSON(needs.plan.outputs.job_timeout) }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # A compromised agent must not be able to read a credential out of .git/config.
+          persist-credentials: false
+
+      - name: Lend this machine
+        working-directory: agent
+        shell: bash
+        env:
+          # Dynamic secret selection: the caller writes a secret named for its session, so
+          # two sessions running at once cannot overwrite each other's rendezvous. An
+          # absent secret is an empty string, which cs_runner reports as the fork-pull-
+          # request case rather than hanging.
+          LANE_RENDEZVOUS: ${{ secrets[format('LANE_{0}', inputs.session)] }}
+          # Which leg of the bundle this job is. Told, not detected: two runners that both
+          # decided they were "linux" would request the same reverse-forward port, and the
+          # second would be refused while the caller drove the first and labelled it twice.
+          LANE_PLATFORM: ${{ matrix.platform }}
+          LANE_TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+          # If the caller dies, stop rather than holding the machine to the job cap --
+          # which is a FAILURE, not a skip, and burns the whole matrix leg.
+          AGENT_IDLE: "1800"
+        run: ${{ matrix.py }} cs_runner.py

@@ -1,0 +1,13 @@
+# *** THE WINDOWS RUNNER CHECKED THIS OUT WITH CRLF AND THE AGENT'S IDENTITY CHANGED. ***
+#
+# The caller pins the sha256 of cs_exec_agent.py and rejects any answer that reports a
+# different digest -- that is what makes an edited copy of this repository RED instead of
+# quietly changing a result. git's default on Windows converts LF to CRLF on checkout, so
+# the same commit produced digest 2404d9ea2e23 there and 42c2c325bd78 on Linux and macOS,
+# and every Windows answer would have been refused as "the harness was edited under this
+# run". Observed live on 2026-08-06.
+#
+# The digest is also computed over normalised bytes, so this file is belt and the
+# normalisation is braces. Both, because a harness whose identity depends on which OS
+# cloned it is a trap that will be re-sprung by the next file added here.
+* -text
